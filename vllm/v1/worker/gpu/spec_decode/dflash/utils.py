@@ -78,6 +78,8 @@ def load_dflash_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
     draft_vllm_config = replace(
         vllm_config,
         is_speculative_draft=True,
+        # The target may load from GGUF; the drafter keeps its own format.
+        load_config=speculative_config.draft_load_config or vllm_config.load_config,
         offload_config=copy.deepcopy(vllm_config.offload_config),
         kernel_config=copy.deepcopy(vllm_config.kernel_config),
         compilation_config=clone_draft_compilation_config(
