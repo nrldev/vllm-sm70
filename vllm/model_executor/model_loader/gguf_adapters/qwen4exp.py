@@ -113,7 +113,13 @@ class Qwen4ExpAdapter(Qwen35MoeAdapter):
 
     def build_name_map(self, tensors):
         table = "per_layer_token_embd.weight"
-        regular = {key: value for key, value in tensors.items() if key != table}
+        # The extra nextn (MTP) block sits past the decoder layers; unused here.
+        extra = f"blk.{self.config.num_hidden_layers}."
+        regular = {
+            key: value
+            for key, value in tensors.items()
+            if key != table and not key.startswith(extra)
+        }
         result = super().build_name_map(regular)
         if table in tensors:
             layers = self.config.ple_layer_ids

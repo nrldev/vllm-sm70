@@ -121,7 +121,7 @@ class GGUFModelLoader(BaseModelLoader):
         """
         config = model_config.hf_config
         text_config = config.get_text_config()
-        if text_config.model_type == "qwen4_exp_text":
+        if text_config.model_type in ("qwen4_exp_text", "qwen4_moe_text"):
             from vllm.transformers_utils.gguf_config import load_gguf_config
 
             native_config = load_gguf_config(self._prepare_weights(model_config))
