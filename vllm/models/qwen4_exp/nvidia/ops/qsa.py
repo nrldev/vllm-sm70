@@ -3465,6 +3465,26 @@ def qsa_sparse_m8_w8_attention(
     return True
 
 
+def _sm70_qsa_per_kv_head(run, query_heads: int, kv_heads: int) -> bool:
+    """Run a one-KV-head SM70 kernel once per KV head held by this rank.
+
+    The native decode kernels take a single KV head, which is what a TP2/TP4
+    rank owns. A single device owns all of them; the kernels accept strided
+    views, so every KV head runs on its own query-head group. Admission checks
+    are the same for each group: a refusal can only come from the first one.
+    """
+    if query_heads % kv_heads:
+        return False
+    group = query_heads // kv_heads
+    for index in range(kv_heads):
+        heads = slice(index * group, (index + 1) * group)
+        if not run(heads, slice(index, index + 1)):
+            if index:
+                raise RuntimeError("SM70 QSA kernel refused a later KV head")
+            return False
+    return True
+
+
 def _get_sm70_qsa_gpu_kv_fp16_op():
     global _SM70_QSA_GPU_FP16_OP, _SM70_QSA_GPU_FP16_PROBED
     if _SM70_QSA_GPU_FP16_PROBED:
@@ -3499,6 +3519,24 @@ def _try_sm70_qsa_gpu_kv_fp16(
     op = _get_sm70_qsa_gpu_kv_fp16_op()
     if op is None:
         return False
+    if k_cache.ndim == 4 and k_cache.shape[2] > 1:
+        return _sm70_qsa_per_kv_head(
+            lambda heads, kv: _try_sm70_qsa_gpu_kv_fp16(
+                q[:, heads],
+                k_cache[:, :, kv],
+                v_cache[:, :, kv],
+                logical_indices,
+                block_table,
+                token_to_req,
+                query_positions,
+                sequence_lengths,
+                out[:, heads],
+                None if output_gate is None else output_gate[:, heads],
+                None if lse is None else lse[:, heads],
+            ),
+            q.shape[1],
+            k_cache.shape[2],
+        )
     m_rows = q.shape[0]
     if (
         not (1 <= m_rows <= 64)
@@ -3615,6 +3653,31 @@ def _try_sm70_qsa_gpu_kv_int8(
     op = _get_sm70_qsa_gpu_kv_int8_op()
     if op is None:
         return False
+    if (
+        k_cache.ndim == 4
+        and k_cache.shape[2] > 1
+        and k_scale_cache is not None
+        and v_scale_cache is not None
+    ):
+        return _sm70_qsa_per_kv_head(
+            lambda heads, kv: _try_sm70_qsa_gpu_kv_int8(
+                q[:, heads],
+                k_cache[:, :, kv],
+                v_cache[:, :, kv],
+                k_scale_cache[:, :, kv],
+                v_scale_cache[:, :, kv],
+                logical_indices,
+                block_table,
+                token_to_req,
+                query_positions,
+                sequence_lengths,
+                out[:, heads],
+                None if output_gate is None else output_gate[:, heads],
+                None if lse is None else lse[:, heads],
+            ),
+            q.shape[1],
+            k_cache.shape[2],
+        )
     if (
         k_scale_cache is None
         or v_scale_cache is None
