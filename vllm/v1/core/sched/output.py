@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from vllm.multimodal.inputs import MultiModalFeatureSpec
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
+    from vllm.v1.core.sched.parking import PageMoves
     from vllm.v1.request import Request
     from vllm.v1.spec_decode.ddtree_payload import DDTreeDraftPayload
 else:
@@ -26,6 +27,7 @@ else:
     PoolingParams = object
     SamplingParams = object
     DDTreeDraftPayload = object
+    PageMoves = object
     Request = object
 
 
@@ -297,6 +299,10 @@ class SchedulerOutput:
     # VLLM_V41_PP_AHEAD: requests scheduled while a step of theirs is still in
     # flight (the worker reads their previous round from per-request tables).
     v41_ahead_req_ids: set[str] | None = None
+
+    # Whole pages of parked requests: copied to the host before new blocks are
+    # zeroed, brought back after it (vllm.v1.core.sched.parking).
+    page_moves: PageMoves | None = None
 
     # Adaptive MTP (EntMTP): number of speculative draft steps to generate for
     # the next decode step (None uses the configured num_speculative_tokens).

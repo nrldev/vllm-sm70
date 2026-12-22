@@ -55,6 +55,7 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
     TokenTail,
 )
+from vllm.v1.core.sched.parking import RETURN_MARGIN, ParkingLot
 from vllm.v1.core.sched.phase_separation import (
     Phase,
     PhaseConfig,
@@ -514,6 +515,11 @@ class Scheduler(SchedulerInterface):
             # so update_from_output can read slot data even if a later
             # schedule() frees the blocks (async scheduling race).
             self._re_block_ids: dict[str, list[int]] = {}
+        self.parking = ParkingLot.create(
+            vllm_config,
+            kv_cache_config,
+            self.routed_experts_mgr if self.enable_return_routed_experts else None,
+        )
 
         self._pause_state: PauseState = PauseState.UNPAUSED
 
@@ -765,7 +771,7 @@ class Scheduler(SchedulerInterface):
         scheduled_new_reqs: list[Request] = []
         scheduled_resumed_reqs: list[Request] = []
         scheduled_running_reqs: list[Request] = []
-        preempted_reqs: list[Request] = []
+        preempted_reqs: list[Request] = self._park_for_waiting()
 
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
         num_scheduled_tokens: dict[str, int] = {}
@@ -1586,6 +1592,13 @@ class Scheduler(SchedulerInterface):
                     step_skipped_waiting.prepend_request(request)
                     continue
 
+                parked = self.parking is not None and request_id in self.parking
+                if parked and self.running:
+                    need = self.parking.pages_for(request.num_tokens + 1)
+                    free = self.kv_cache_manager.block_pool.get_num_free_blocks()
+                    if free < need + RETURN_MARGIN:
+                        break
+
                 num_external_computed_tokens = 0
                 load_kv_async = False
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
@@ -1811,6 +1824,12 @@ class Scheduler(SchedulerInterface):
                             num_hits=connector_prefix_cache_hits,
                             preempted=request.num_preemptions > 0,
                         )
+
+                if parked:
+                    restored = self.parking.restore(
+                        request_id, self.kv_cache_manager.get_block_ids(request_id)
+                    )
+                    assert restored == num_computed_tokens
 
                 request = request_queue.pop_request()
                 if load_kv_async:
@@ -2107,6 +2126,7 @@ class Scheduler(SchedulerInterface):
             boundary_state_offloads=(
                 boundary_state_offloads if self.connector is not None else None
             ),
+            page_moves=self.parking.take_moves() if self.parking is not None else None,
         )
         if self.v41_ahead:
             scheduler_output.v41_ahead_req_ids = v41_ahead_ids
@@ -2212,6 +2232,46 @@ class Scheduler(SchedulerInterface):
             entry.key,
         )
 
+    def _park_for_waiting(self) -> list[Request]:
+        """Park running requests that stand in the way of waiting ones of a better priority.
+
+        Runs before the step is given out, so a victim has nothing scheduled to undo; the
+        waiting requests enter with the next step.
+        """
+        if (
+            self.parking is None
+            or self.policy != SchedulingPolicy.PRIORITY
+            or not self.running
+            or not (self.waiting or self.skipped_waiting)
+        ):
+            return []
+        worst = max(self.running)
+        waiting = sorted(
+            r
+            for r in itertools.chain(self.waiting, self.skipped_waiting)
+            if r.priority < worst.priority
+        )
+        free = self.kv_cache_manager.block_pool.get_num_free_blocks()
+        seats = self.max_num_running_reqs - len(self.running)
+        victims: list[Request] = []
+        for request in waiting:
+            need = self.parking.pages_for(request.num_tokens + 1)
+            if request.request_id in self.parking:
+                need += RETURN_MARGIN
+            while need > free or seats <= 0:
+                worst = max(self.running, default=None)
+                if worst is None or worst.priority <= request.priority:
+                    return victims
+                blocks = self.kv_cache_manager.get_block_ids(worst.request_id)
+                free += sum(b != 0 for group in blocks for b in group)
+                seats += 1
+                self.running.remove(worst)
+                self._preempt_request(worst, time.monotonic())
+                victims.append(worst)
+            free -= need
+            seats -= 1
+        return victims
+
     def _preempt_request(self, request: Request, timestamp: float) -> None:
         """Preempt a request and put it back to the waiting queue.
 
@@ -2221,10 +2281,14 @@ class Scheduler(SchedulerInterface):
         assert request.status == RequestStatus.RUNNING, (
             "Only running requests can be preempted"
         )
+        parked = self.parking is not None and self.parking.park(
+            request, self.kv_cache_manager.get_block_ids(request.request_id)
+        )
         self.kv_cache_manager.free(request)
         self.encoder_cache_manager.free(request)
         request.status = RequestStatus.PREEMPTED
-        request.num_computed_tokens = 0
+        if not parked:
+            request.num_computed_tokens = 0
         if request.spec_token_ids:
             request.spec_token_ids = []
         request.num_preemptions += 1
@@ -3401,6 +3465,8 @@ class Scheduler(SchedulerInterface):
 
     def _free_blocks(self, request: Request):
         assert request.is_finished()
+        if self.parking is not None:
+            self.parking.drop(request.request_id)
         self.kv_cache_manager.free(request)
         self.ddtree_payloads_by_req_id.pop(request.request_id, None)
         del self.requests[request.request_id]

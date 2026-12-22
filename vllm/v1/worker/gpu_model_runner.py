@@ -1522,6 +1522,9 @@ class GPUModelRunner(
         # self.model: nn.Module  # Set after load_model
         # Initialize in initialize_kv_cache
         self.kv_caches: list[torch.Tensor] = []
+        self._page_tensors: list[torch.Tensor] = []
+        self._page_mover = None
+        self._parking_enabled = float(os.environ.get("VLLM_SM70_PARK_GIB", "0")) > 0
         # Initialize in initialize_kv_cache_tensors
         self.cross_layers_kv_cache: torch.Tensor | None = None
         self.cross_layers_attn_backend: type[AttentionBackend] | None = None
@@ -2282,6 +2285,25 @@ class GPUModelRunner(
             },
         )
 
+    def _get_page_mover(self):
+        """Host pool of parked requests (``vllm.v1.core.sched.parking``)."""
+        if self._page_mover is None:
+            from vllm import _sm70_fused
+            from vllm.v1.core.sched.parking import host_page_count
+            from vllm.v1.worker.page_mover import PageMover
+
+            config = self.kv_cache_config
+            self._page_mover = PageMover(
+                # int16 recurrent states are pages plus a table of scales by block.
+                [
+                    *self._page_tensors,
+                    *_sm70_fused.scale_tables(self._page_tensors, config.num_blocks),
+                ],
+                config.num_blocks,
+                host_page_count(config),
+            )
+        return self._page_mover
+
     def _zero_block_ids(self, block_ids: list[int]) -> None:
         """Zero the KV cache memory for the given block IDs."""
         if hasattr(self, "_kv_block_zeroer"):
@@ -2429,6 +2451,13 @@ class GPUModelRunner(
         The SamplingMetadata is updated and copied to the GPU if there is a
         new/resumed/paused/finished request in the batch.
         """
+        # Pages of parked requests leave before anything writes to their blocks. The
+        # host pool is pinned at the first step: it takes seconds.
+        if self._parking_enabled:
+            mover = self._get_page_mover()
+            if scheduler_output.page_moves is not None:
+                mover.out(scheduler_output.page_moves.out)
+
         # A lifecycle-only batch can return before Mamba input preprocessing.
         if self.mamba_state_idx or self._mamba_accepted_token_state_rows:
             for req_id in mamba_utils.iter_mamba_state_reset_req_ids(scheduler_output):
@@ -2481,6 +2510,8 @@ class GPUModelRunner(
                 scheduler_output.kv_block_copies,
                 scheduler_output.kv_block_copy_groups,
             )
+        if scheduler_output.page_moves is not None:
+            self._get_page_mover().back(scheduler_output.page_moves.back)
 
         # Free the cached encoder outputs.
         for mm_hash in scheduler_output.free_encoder_mm_hashes:
@@ -14005,6 +14036,9 @@ class GPUModelRunner(
             # Fallback to the general case
             # Initialize the memory buffer for KV cache
             kv_cache_raw_tensors = self._allocate_kv_cache_tensors(kv_cache_config)
+            self._page_tensors = list(
+                {t.data_ptr(): t for t in kv_cache_raw_tensors.values()}.values()
+            )
 
             # Change the memory buffer to the desired shape
             kv_caches = self._reshape_kv_cache_tensors(

@@ -34,6 +34,22 @@ def state_scales(state: torch.Tensor) -> torch.Tensor | None:
     return table
 
 
+def scale_tables(pools, num_blocks: int) -> list[torch.Tensor]:
+    """The scale tables of int16 states kept in ``pools``, each indexed by block.
+
+    Tables of pools that are gone (memory profiling makes one) stay in the registry.
+    """
+    spans = [(p.data_ptr(), p.data_ptr() + p.numel() * p.element_size()) for p in pools]
+    found = [
+        table
+        for at, table in _scale_tables.items()
+        if table.shape[0] == num_blocks and any(a <= at < b for a, b in spans)
+    ]
+    if GDN_I16 and not found:
+        raise RuntimeError("int16 GDN states without a scale table: they cannot be moved")
+    return found
+
+
 def refuse_int16_states(*args, **kwargs):
     """Stands in for recurrence kernels that read float states only."""
     raise RuntimeError("this GDN path cannot read int16 states (VLLM_SM70_GDN_I16)")
