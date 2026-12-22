@@ -2293,6 +2293,10 @@ class GPUModelRunner(
             from vllm.v1.worker.page_mover import PageMover
 
             config = self.kv_cache_config
+            found = sum(t.numel() * t.element_size() for t in self._page_tensors)
+            expected = sum(t.size for t in config.kv_cache_tensors)
+            if found != expected:
+                raise RuntimeError(f"parking sees {found} of {expected} KV pool bytes")
             self._page_mover = PageMover(
                 # int16 recurrent states are pages plus a table of scales by block.
                 [
