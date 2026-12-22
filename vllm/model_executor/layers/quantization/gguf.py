@@ -9,11 +9,13 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization import QuantizationMethods
 
+import os
 import torch
 from gguf import GGMLQuantizationType as WeightType
 from torch.nn.parameter import Parameter, UninitializedParameter
 
 from vllm import _custom_ops as ops
+from vllm import _sm70_fused
 from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.gguf import (
@@ -39,6 +41,7 @@ from vllm.model_executor.layers.quantization.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
 )
+from vllm.model_executor.layers.quantization import gguf_fused_experts
 from vllm.model_executor.layers.quantization.gguf_layout import GGUFLinearLayout
 from vllm.model_executor.layers.quantization.gguf_native import (
     NATIVE_TYPES,
@@ -1312,13 +1315,39 @@ class GGUFEmbeddingMethod(GGUFLinearMethod):
         ):
             self.native_admission = {"canonical_reason": "original_embedding_storage"}
             self._prepare_native_weights(layer)
+            self._move_to_host(layer)
             return
         super().process_weights_after_loading(layer)
+
+    def _move_to_host(self, layer) -> None:
+        """``VLLM_SM70_EMBEDDING_HOST=1``: keep a Q8_0 token embedding in pinned host
+        memory; a step reads its rows over PCIe and the device gets the space."""
+        qweight = layer.qweight
+        if (
+            os.environ.get("VLLM_SM70_EMBEDDING_HOST") != "1"
+            or layer.qweight_type.weight_type != 8
+            or self.params_dtype != torch.float16
+            or not qweight.is_cuda
+            or qweight.dim() != 2
+            or qweight.shape[1] != qweight.tensor_shape[1] // 32 * 34
+            or not _sm70_fused.load()
+        ):
+            return
+        layer._host_rows = qweight.data.cpu().pin_memory()
+        layer._host_table = _sm70_fused.register_host_table(layer._host_rows)
+        qweight.data = qweight.data.new_empty(0)
+        torch.cuda.empty_cache()
+        logger.info(
+            "Token embedding: %.2f GiB kept in pinned host memory",
+            layer._host_rows.numel() / 2**30,
+        )
 
     def embedding(self, layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor:
         qweight = layer.qweight
         qweight_type = layer.qweight_type.weight_type
         hidden_size = qweight.tensor_shape[1]
+        if hasattr(layer, "_host_table"):
+            return torch.ops.vllm.sm70_host_rows(x, layer._host_table, hidden_size)
 
         return apply_gguf_embedding(
             x,
@@ -1426,6 +1455,22 @@ class GGUFLMHeadMethod(GGUFEmbeddingMethod):
             else None
         )
         super().process_weights_after_loading(layer)
+        self.fused_head = (
+            weight_type == int(WeightType.Q8_0)
+            and raw.is_cuda
+            and self.params_dtype == torch.float16
+            and raw.shape[0] % 32 == 0
+            and raw.shape[1] % 68 == 0
+            and raw.is_contiguous()
+            and raw.data_ptr() % 128 == 0
+            and layer.qweight.data_ptr() == raw.data_ptr()
+            and _sm70_fused.load()
+        )
+        if self.fused_head:
+            gguf_fused_experts.pack_q8_(raw)
+            self.native_admission["lm_head"] = {"operator": "sm70_fused.q8_linear", "reason": None}
+            logger.info_once("GGUF lm_head: repacked for the SM70 tensor cores, fp32 logits")
+            return
         if self.canonical_lm_head and self.canonical_projections:
             assert self.lm_head_capability is not None
             # Q4_K keeps its faster raw M1 route. The calibrated Q6_K head
@@ -1455,6 +1500,11 @@ class GGUFLMHeadMethod(GGUFEmbeddingMethod):
             }
 
     def apply(self, layer, x, bias=None):
+        if getattr(self, "fused_head", False):
+            flat = x.reshape(-1, x.shape[-1]).contiguous()
+            out = torch.ops.sm70_fused.q8_linear(flat, layer.qweight, True)
+            out = out.view(*x.shape[:-1], out.shape[-1])
+            return out if bias is None else out.add_(bias)
         if hasattr(layer, "gguf_lm_head_raw"):
             assert self.lm_head_capability is not None
             projection = layer.gguf_tm_projections[0]

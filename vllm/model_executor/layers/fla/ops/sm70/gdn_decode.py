@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
+from vllm import _sm70_fused
 from vllm.model_executor.layers.fla.ops.gdn_stages import (
     GdnHeadContract,
 )
@@ -108,10 +109,6 @@ def flashqla_decode(
     native_policy=None,
 ) -> torch.Tensor:
     del cu_seqlens
-    from flash_qla.ops.gated_delta_rule.chunk.sm70.fused_fwd import (
-        gdn_decode_mixed_qkv_global_state_sm70,
-    )
-
     state_indices = state_indices[:num_decode_tokens].contiguous()
     if core_attn_out is None:
         core_attn_out = mixed_qkv.new_empty(
@@ -127,6 +124,27 @@ def flashqla_decode(
         if out.is_contiguous()
         else torch.empty(out.shape, dtype=out.dtype, device=out.device)
     )
+    scales = _sm70_fused.state_scales(ssm_state)
+    if scales is not None:
+        torch.ops.sm70_fused.gdn_decode_i16(
+            mixed_qkv[:num_decode_tokens],
+            a[:num_decode_tokens].contiguous(),
+            b[:num_decode_tokens].contiguous(),
+            A_log,
+            dt_bias.float().contiguous(),
+            ssm_state,
+            scales,
+            state_indices,
+            kernel_out,
+            contract.head_k_dim**-0.5,
+        )
+        if kernel_out is not out:
+            out.copy_(kernel_out)
+        return out.unsqueeze(0)
+    from flash_qla.ops.gated_delta_rule.chunk.sm70.fused_fwd import (
+        gdn_decode_mixed_qkv_global_state_sm70,
+    )
+
     gdn_decode_mixed_qkv_global_state_sm70(
         mixed_qkv=mixed_qkv[:num_decode_tokens],
         a=a[:num_decode_tokens].contiguous(),

@@ -7,5 +7,5 @@ PYTHON=${PYTHON:-python}
 T=$($PYTHON -c 'import os, torch; print(os.path.dirname(torch.__file__))')
 OUT=${1:-$HERE/../../vllm}
 "${CUDA_HOME:?}/bin/nvcc" -ccbin "${CXX:-g++}" -std=c++17 -O3 -arch=sm_70 --shared -Xcompiler -fPIC -Wno-deprecated-gpu-targets \
-  -I"$T/include" -I"$T/include/torch/csrc/api/include" "$HERE/fused_experts.cu" "$HERE/fused_lora.cu" -o "$OUT/_sm70_fused_C.so" \
+  -I"$T/include" -I"$T/include/torch/csrc/api/include" "$HERE/grouped_experts.cu" "$HERE/q8_linear.cu" "$HERE/fused_lora.cu" "$HERE/host_rows.cu" "$HERE/gdn_state_i16.cu" -o "$OUT/_sm70_fused_C.so" \
   -L"$T/lib" -lc10 -lc10_cuda -ltorch -ltorch_cpu -ltorch_cuda -Xlinker -rpath -Xlinker "$T/lib"

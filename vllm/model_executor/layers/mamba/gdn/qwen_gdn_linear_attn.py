@@ -177,6 +177,19 @@ flashqla_sm70_chunk_gated_delta_rule_vllm_decode = (
     flashqla_prefill_provider.flashqla_sm70_chunk_gated_delta_rule_vllm_decode
 )
 
+from vllm import _sm70_fused
+
+if _sm70_fused.GDN_I16:
+    # Only the FlashQLA decode and prefill entry points read an int16 pool.
+    fused_recurrent_gated_delta_rule = _sm70_fused.refuse_int16_states
+    fused_recurrent_gated_delta_rule_packed_decode = _sm70_fused.refuse_int16_states
+    fused_sigmoid_gating_delta_rule_update = _sm70_fused.refuse_int16_states
+    fused_sigmoid_gating_delta_rule_update_mixed_qkv = _sm70_fused.refuse_int16_states
+    fused_sigmoid_gating_delta_rule_update_mixed_qkv_out = (
+        _sm70_fused.refuse_int16_states
+    )
+    mixed_qkv_recurrence = _sm70_fused.refuse_int16_states
+
 logger = init_logger(__name__)
 
 _SM70_GDN_DUMP_COUNTS = legacy_channel("gdn_core").counts

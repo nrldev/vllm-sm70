@@ -874,7 +874,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" AND SM70_TURBOMIND_ARCHS)
     WITH_SOABI)
   define_extension_target(
     _sm70_fused_C DESTINATION vllm LANGUAGE CUDA
-    SOURCES "csrc/sm70_fused/fused_experts.cu" "csrc/sm70_fused/fused_lora.cu"
+    SOURCES "csrc/sm70_fused/grouped_experts.cu" "csrc/sm70_fused/q8_linear.cu" "csrc/sm70_fused/fused_lora.cu"
+            "csrc/sm70_fused/host_rows.cu" "csrc/sm70_fused/gdn_state_i16.cu"
     COMPILE_FLAGS ${VLLM_GPU_FLAGS}
     ARCHITECTURES "70"
     WITH_SOABI)

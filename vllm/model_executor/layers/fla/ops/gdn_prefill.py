@@ -4,6 +4,7 @@
 
 import torch
 
+from vllm import _sm70_fused
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fla.ops import (
     chunk_gated_delta_rule as fla_chunk_gated_delta_rule,
@@ -118,8 +119,10 @@ class GdnPrefill:
         """
         assert state_indices is not None
         assert has_initial_state is not None
+        scales = _sm70_fused.state_scales(ssm_state)  # an int16 pool, else None
         use_indexed_original_prefill = (
-            self.gdn_prefill_backend == "flashqla_sm70"
+            scales is None
+            and self.gdn_prefill_backend == "flashqla_sm70"
             and self.execution_plan.original_prefill
             and self.execution_plan.indexed_prefill
             and state_indices.ndim == 1
@@ -128,7 +131,13 @@ class GdnPrefill:
         if use_indexed_original_prefill:
             initial_state = ssm_state
         else:
-            initial_state = ssm_state[state_indices].contiguous()  # type: ignore[index]
+            initial_state = (
+                ssm_state[state_indices].contiguous()  # type: ignore[index]
+                if scales is None
+                else torch.ops.sm70_fused.gdn_state_load_i16(
+                    ssm_state, scales, state_indices
+                )
+            )
             initial_state[~has_initial_state, ...] = 0  # type: ignore[operator]
         self.profiler.end(
             layer_name,
@@ -212,7 +221,12 @@ class GdnPrefill:
         profile_start = self.profiler.start()
         if not use_indexed_original_prefill:
             assert last_recurrent_state is not None
-            ssm_state[state_indices] = last_recurrent_state.to(ssm_state.dtype)
+            if scales is None:
+                ssm_state[state_indices] = last_recurrent_state.to(ssm_state.dtype)
+            else:
+                torch.ops.sm70_fused.gdn_state_store_i16(
+                    ssm_state, scales, state_indices, last_recurrent_state
+                )
         self.profiler.end(
             layer_name,
             "state_writeback",

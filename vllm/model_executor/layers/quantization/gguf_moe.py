@@ -401,8 +401,8 @@ class GGUFNativeMoEMethod(FusedMoEMethodBase):
         ):
             self.fused_experts = gguf_fused_experts.fused_experts()
             if self.fused_experts is not None:
-                for bank in banks.values():
-                    gguf_fused_experts.pack_(bank)
+                for shard, bank in banks.items():
+                    gguf_fused_experts.pack_(bank, wide=shard != "w2")
                 logger.info_once("GGUF experts: repacked for the fused SM70 kernels")
         self.native_admission["fused_experts"] = self.fused_experts is not None
         self.native_admission["small_m_dp4a"] = {

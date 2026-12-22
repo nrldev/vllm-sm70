@@ -12605,6 +12605,14 @@ class GPUModelRunner(
             # MM Encoder only model no need to run sampler.
             return torch.tensor([])
 
+        # A fresh torch.compile can leave gigabytes of freed blocks in the caching
+        # allocator; Triton loads its kernels outside of it and finds no memory.
+        if torch.cuda.mem_get_info(self.device)[0] < 1 << 30:
+            logger.info(
+                "Returning %.2f GiB of cached blocks before the sampler warmup",
+                (torch.cuda.memory_reserved() - torch.cuda.memory_allocated()) / 2**30,
+            )
+            torch.cuda.empty_cache()
         hidden_states = torch.rand_like(hidden_states)
 
         logits = self.model.compute_logits(hidden_states)
