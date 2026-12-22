@@ -32,6 +32,7 @@ from vllm.lora.utils import (
     replace_submodule,
 )
 from vllm.model_executor.layers.fused_moe import FusedMoE
+from vllm.model_executor.utils import get_moe_expert_mapping
 from vllm.model_executor.models import (
     SupportsLoRA,
     is_pooling_model,
@@ -387,6 +388,9 @@ class LoRAModelManager:
                 continue
 
             if not self._match_target_modules(module_name):
+                continue
+
+            if isinstance(module, FusedMoE) and not get_moe_expert_mapping(self.model):
                 continue
 
             punica_wrapper = self._get_punica_wrapper(module_name)

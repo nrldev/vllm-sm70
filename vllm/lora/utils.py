@@ -223,7 +223,7 @@ def get_supported_lora_modules(model: nn.Module) -> list[str]:
         if isinstance(module, (LinearBase,)):
             supported_lora_modules.add(name.split(".")[-1])
 
-        if isinstance(module, (FusedMoE,)):
+        if isinstance(module, (FusedMoE,)) and get_moe_expert_mapping(model):
             supported_lora_modules.add(name.split(".")[-1])
 
     return list(supported_lora_modules)
@@ -384,9 +384,12 @@ def process_packed_modules_mapping(
 
             return packed_modules_mapping
         else:
-            raise AttributeError(
-                "To support LoRA for MoE model, "
-                "'get_expert_mapping' must be implemented"
+            # No expert mapping: the experts themselves take no adapter
+            # (LoRAModelManager leaves them unwrapped), every other layer does.
+            logger.info_once(
+                "%s has no expert mapping: LoRA is served on its linear layers only.",
+                model.__class__.__name__,
             )
+            return get_packed_modules_mapping(model)
     else:
         return get_packed_modules_mapping(model)

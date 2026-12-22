@@ -38,6 +38,18 @@ def _mcp_apply(x, bias, layer: "ColumnParallelLinearWithLoRA"):
     x = x.view(-1, x.shape[-1])
     output, out_orig_shape = output.view(-1, output.shape[-1]), output.shape
 
+    # Unsharded with the fused SM70 kernel: no communication, two launches.
+    if layer.tp_size == 1 and getattr(layer.punica_wrapper, "fused_lora", None):
+        layer.punica_wrapper.add_lora_linear(
+            output,
+            x,
+            layer.lora_a_stacked,
+            layer.lora_b_stacked,
+            1.0,
+            layer.output_slices,
+        )
+        return output.view(*out_orig_shape)
+
     # Since communication is needed, the buffer is directly initialized as a
     # tensor rather than a tuple of tensor.
     local_lora_rank = layer.lora_a_stacked[0].shape[2]

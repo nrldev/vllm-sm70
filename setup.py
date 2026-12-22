@@ -1348,6 +1348,9 @@ if _is_cuda():
         # These extensions use pybind11/libtorch_python and therefore require
         # the interpreter-specific CPython ABI suffix emitted by CMake.
         ext_modules.append(
+            CMakeExtension(name="vllm._sm70_fused_C", py_limited_api=False)
+        )
+        ext_modules.append(
             CMakeExtension(name="vllm._sm70_qsa_device_C", py_limited_api=False)
         )
         ext_modules.append(

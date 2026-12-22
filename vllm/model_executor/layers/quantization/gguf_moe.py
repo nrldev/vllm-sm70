@@ -11,6 +11,7 @@ from torch.nn import Parameter
 
 from vllm._sm70.policy import register_policy_op
 from vllm.config import get_current_vllm_config_or_none
+from vllm.logger import init_logger
 from vllm.model_executor.kernels.gguf import (
     GGUFDecoderFamily,
     admit_moe_fallback,
@@ -23,6 +24,7 @@ from vllm.model_executor.layers.fused_moe import (
     MoEActivation,
 )
 from vllm.model_executor.layers.fused_moe.moe_fused_mul_sum import moe_fused_mul_sum
+from vllm.model_executor.layers.quantization import gguf_fused_experts
 from vllm.model_executor.layers.quantization.gguf_native import (
     NATIVE_TYPES,
     empty_guarded_weight,
@@ -36,6 +38,8 @@ from vllm.transformers_utils.gguf_tensor_reader import quant_size, quant_type_na
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.gguf import GGUFConfig
+
+logger = init_logger(__name__)
 
 
 @functools.cache
@@ -191,6 +195,7 @@ class GGUFNativeMoEMethod(FusedMoEMethodBase):
         }
         self.expert_cache = None
         self.cache_layer = -1
+        self.fused_experts = None
 
     @property
     def topk_indices_dtype(self):
@@ -381,6 +386,25 @@ class GGUFNativeMoEMethod(FusedMoEMethodBase):
                 and self.weight_types["w2"] in (16, 17, 29)
                 and v41_dp4a_available()
             )
+        # Fully resident Q6_K banks of the 35B-A3B shape are repacked in place; from
+        # then on only the fused operator reads them.
+        banks = {shard: getattr(layer, "gguf_" + shard) for shard in ("w1", "w3", "w2")}
+        if (
+            self.fused_experts is None
+            and self.expert_cache is None
+            and layer.expert_map is None
+            and layer.activation == MoEActivation.SILU
+            and current_platform.is_device_capability(70)
+            and self.params_dtype == torch.float16
+            and (self.hidden_size, self.intermediate_size) == (2048, 512)
+            and gguf_fused_experts.admitted(banks, self.weight_types)
+        ):
+            self.fused_experts = gguf_fused_experts.fused_experts()
+            if self.fused_experts is not None:
+                for bank in banks.values():
+                    gguf_fused_experts.pack_(bank)
+                logger.info_once("GGUF experts: repacked for the fused SM70 kernels")
+        self.native_admission["fused_experts"] = self.fused_experts is not None
         self.native_admission["small_m_dp4a"] = {
             "enabled": self.dp4a_admitted,
             "reason": None
@@ -423,6 +447,15 @@ class GGUFNativeMoEMethod(FusedMoEMethodBase):
                 self.expert_trace_tokens,
                 self.trace_layers,
                 self.num_experts,
+            )
+        if self.fused_experts is not None:
+            return self.fused_experts(
+                x.contiguous(),
+                ids,
+                topk_weights.float().contiguous(),
+                layer.gguf_w1,
+                layer.gguf_w3,
+                layer.gguf_w2,
             )
         mask = None
         if layer.expert_map is not None:

@@ -25,6 +25,7 @@ if HAS_TRITON:
     )
 
 from vllm import _custom_ops as ops
+from vllm import _sm70_fused
 
 from .punica_base import PunicaWrapperBase
 
@@ -48,6 +49,10 @@ class PunicaWrapperGPU(PunicaWrapperBase):
 
         self.lora_config = kwargs["lora_config"]
         self.max_loras = self.lora_config.max_loras
+        # Shrink and expand of every slice in two launches (SM70, fp16).
+        self.fused_lora = (
+            torch.ops.sm70_fused.lora_add_ if _sm70_fused.load() else None
+        )
 
         # Compute captured LoRA counts for cudagraph specialization.
         captured_lora_counts = get_captured_lora_counts(
@@ -240,6 +245,26 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             ".add_lora_linear() instead of being passed in."
         )
         r = lora_b_stacked[0].size(-1)
+        if (
+            self.fused_lora is not None
+            and scale == 1.0
+            and kwargs.get("add_inputs", True)
+            and x.dtype == y.dtype == torch.float16
+            and x.dim() == y.dim() == 2
+            and r % 8 == 0
+            and len(output_slices) <= 4
+        ):
+            meta = self.token_mapping_meta
+            self.fused_lora(
+                y,
+                x,
+                list(lora_a_stacked),
+                list(lora_b_stacked),
+                list(output_slices),
+                meta.token_lora_mapping[: x.size(0)],
+                meta.no_lora_flag_cpu,
+            )
+            return
         # We set the buffer to be float32 by default, refer to:
         # https://github.com/triton-lang/triton/issues/1387
         # Note: buffer is zeroed inside the shrink op
